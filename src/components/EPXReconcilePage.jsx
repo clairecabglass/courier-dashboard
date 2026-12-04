@@ -18,14 +18,29 @@ const PRINT_STYLES = `
 }`
 
 // Column indices in the EPX Excel file (0-based)
-const COL_WAYBILL     = 0
-const COL_CONSIGNEE   = 7
-const COL_ACTUAL_MASS = 10
-const COL_VOL_MASS    = 11
-const COL_CHRG_MASS   = 13
-const COL_SUBTOTAL    = 14
-const COL_TOTAL_INC   = 16
-const COL_REFERENCE   = 17  // PS number
+// EPX adds/removes columns between invoices — we find them by header name instead of position.
+const COL_WAYBILL     = 0   // col A is always Waybill
+const COL_CONSIGNEE   = 7   // col H is always Consignee (fallback)
+
+function findColIndices(headerRow) {
+  const h = headerRow.map(c => String(c).trim().toLowerCase())
+  const find = (...names) => {
+    for (const n of names) {
+      const i = h.findIndex(c => c === n.toLowerCase())
+      if (i !== -1) return i
+    }
+    return -1
+  }
+  return {
+    consignee:  find('consignee')                             ?? COL_CONSIGNEE,
+    actualMass: find('actual mass', 'actualmass')             ?? -1,
+    volMass:    find('vol mass', 'volmass')                   ?? -1,
+    chrgMass:   find('chrg mass', 'chrgmass', 'charged mass') ?? -1,
+    subtotal:   find('subtotal')                              ?? -1,
+    totalInc:   find('total')                                 ?? -1,
+    reference:  find('reference', 'ref')                     ?? -1,
+  }
+}
 
 function fmt(n) {
   if (n == null || n === '') return '—'
@@ -138,16 +153,17 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
         const wb   = XLSX.read(e.target.result, { type: 'array' })
         const ws   = wb.Sheets[wb.SheetNames[0]]
         const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+        const cols = findColIndices(data[0] || [])
         const lookup = appLookup()
         const parsed = data.slice(1).filter(r => String(r[COL_WAYBILL] || '').trim()).map(r => {
-          const waybill    = String(r[COL_WAYBILL]     || '').trim()
-          const psNo       = String(r[COL_REFERENCE]   || '').trim()
-          const consignee  = String(r[COL_CONSIGNEE]   || '').trim()
-          const subtotal   = parseFloat(r[COL_SUBTOTAL])   || 0
-          const totalInc   = parseFloat(r[COL_TOTAL_INC])  || 0
-          const actualMass = parseFloat(r[COL_ACTUAL_MASS]) || 0
-          const volMass    = parseFloat(r[COL_VOL_MASS])    || 0
-          const chrgMass   = parseFloat(r[COL_CHRG_MASS])   || 0
+          const waybill    = String(r[COL_WAYBILL]                           || '').trim()
+          const psNo       = String(cols.reference  >= 0 ? r[cols.reference]  : '' || '').trim()
+          const consignee  = String(cols.consignee  >= 0 ? r[cols.consignee]  : '' || '').trim()
+          const subtotal   = parseFloat(cols.subtotal  >= 0 ? r[cols.subtotal]  : 0) || 0
+          const totalInc   = parseFloat(cols.totalInc  >= 0 ? r[cols.totalInc]  : 0) || 0
+          const actualMass = parseFloat(cols.actualMass >= 0 ? r[cols.actualMass] : 0) || 0
+          const volMass    = parseFloat(cols.volMass   >= 0 ? r[cols.volMass]   : 0) || 0
+          const chrgMass   = parseFloat(cols.chrgMass  >= 0 ? r[cols.chrgMass]  : 0) || 0
           const appData    = psNo ? (lookup[psNo.toLowerCase()] ?? null) : null
           const found      = psNo ? (psNo.toLowerCase() in lookup) : false
           const appWeight  = appData ? parseAppWeight(appData.itemSummary) : null
