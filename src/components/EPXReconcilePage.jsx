@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { Upload, Download, AlertTriangle, CheckCircle2, XCircle, Info, Printer } from 'lucide-react'
+import { Upload, Download, AlertTriangle, CheckCircle2, XCircle, Info, Printer, ChevronUp, ChevronDown } from 'lucide-react'
 import * as XLSX from 'xlsx'
 
 const PRINT_STYLES = `
@@ -106,12 +106,44 @@ const STATUS_META = {
   not_found:  { label: 'Not found',      bg: 'bg-red-50 dark:bg-red-900/10',      text: 'text-red-700 dark:text-red-400',       badge: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400' },
 }
 
+// Which statuses count as "issues" for the Issues tab
+const ISSUE_STATUSES = new Set(['over_low', 'over_high', 'under_low', 'under_high', 'no_quote', 'not_found'])
+
+const FILTER_TABS = [
+  { key: 'issues',      label: 'Issues' },
+  { key: 'all',         label: 'All' },
+  { key: 'overcharged', label: 'Overcharged' },
+  { key: 'undercharged',label: 'Undercharged' },
+  { key: 'not_found',   label: 'Not Found' },
+  { key: 'match',       label: 'Matches' },
+]
+
+// Sortable column definitions: key matches a computed field on each row
+const SORT_COLS = {
+  waybill:   (r)         => r.waybill,
+  psNo:      (r)         => r.psNo,
+  consignee: (r)         => r.consignee,
+  epxAmt:    (r, incVat) => incVat ? r.totalInc : r.subtotal,
+  appQuote:  (r)         => r.appQuote ?? -Infinity,
+  variance:  (r, incVat) => {
+    const v = variance(incVat ? r.totalInc : r.subtotal, r.appQuote)
+    return v ?? -Infinity
+  },
+  chrgMass:  (r)         => r.chrgMass,
+  appWeight: (r)         => r.appWeight ?? -Infinity,
+  wDiff:     (r)         => r.appWeight != null ? r.chrgMass - r.appWeight : -Infinity,
+  status:    (r, incVat) => rowStatus(incVat ? r.totalInc : r.subtotal, r.appQuote),
+}
+
 export default function EPXReconcilePage({ orders = [], history = [] }) {
-  const [rows,     setRows]     = useState(null)
-  const [filename, setFilename] = useState('')
-  const [incVat,   setIncVat]   = useState(true)
-  const [dragging, setDragging] = useState(false)
-  const [error,    setError]    = useState('')
+  const [rows,      setRows]      = useState(null)
+  const [filename,  setFilename]  = useState('')
+  const [incVat,    setIncVat]    = useState(true)
+  const [dragging,  setDragging]  = useState(false)
+  const [error,     setError]     = useState('')
+  const [activeTab, setActiveTab] = useState('issues')
+  const [sortCol,   setSortCol]   = useState('variance')
+  const [sortAsc,   setSortAsc]   = useState(false)   // default: largest variance first
   const fileRef   = useRef()
   const printRoot = useRef()
 
@@ -171,6 +203,9 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
         })
         setRows(parsed)
         setFilename(file.name)
+        setActiveTab('issues')
+        setSortCol('variance')
+        setSortAsc(false)
       } catch (err) {
         setError('Could not read file: ' + err.message)
       }
@@ -183,35 +218,113 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
     parseFile(e.dataTransfer.files[0])
   }, [parseFile])
 
-  const downloadCSV = () => {
-    if (!rows) return
+  // Apply tab filter
+  const filteredRows = rows ? rows.filter(r => {
+    const epxAmt = incVat ? r.totalInc : r.subtotal
+    const status = !r.found ? 'not_found' : rowStatus(epxAmt, r.appQuote)
+    if (activeTab === 'all')          return true
+    if (activeTab === 'issues')       return ISSUE_STATUSES.has(status)
+    if (activeTab === 'overcharged')  return status === 'over_low' || status === 'over_high'
+    if (activeTab === 'undercharged') return status === 'under_low' || status === 'under_high'
+    if (activeTab === 'not_found')    return status === 'not_found'
+    if (activeTab === 'match')        return status === 'match'
+    return true
+  }) : []
+
+  // Apply sort
+  const sortedRows = [...filteredRows].sort((a, b) => {
+    const fn = SORT_COLS[sortCol]
+    const av = fn(a, incVat)
+    const bv = fn(b, incVat)
+    if (av < bv) return sortAsc ? -1 : 1
+    if (av > bv) return sortAsc ? 1 : -1
+    return 0
+  })
+
+  const handleSort = (col) => {
+    if (sortCol === col) setSortAsc(a => !a)
+    else { setSortCol(col); setSortAsc(false) }
+  }
+
+  const SortIcon = ({ col }) => {
+    if (sortCol !== col) return <ChevronUp size={12} className="text-slate-300 dark:text-slate-600" />
+    return sortAsc
+      ? <ChevronUp size={12} className="text-slate-700 dark:text-slate-200" />
+      : <ChevronDown size={12} className="text-slate-700 dark:text-slate-200" />
+  }
+
+  const buildCSV = (rowsToExport) => {
     const epxCol = incVat ? 'EPX Total (inc VAT)' : 'EPX Subtotal (excl VAT)'
     const header = ['Waybill', 'PS Number', 'Consignee', epxCol, 'App Quote (EPX)', 'Variance', 'EPX Chrg Mass', 'App Weight', 'Weight Diff', 'Status']
-    const body = rows.map(r => {
-      const epxAmt   = incVat ? r.totalInc : r.subtotal
-      const status   = !r.found ? 'Not found' : STATUS_META[rowStatus(epxAmt, r.appQuote)].label
-      const v        = variance(epxAmt, r.appQuote)
-      const wDiff    = r.appWeight != null ? (r.chrgMass - r.appWeight).toFixed(2) : '—'
+    const body = rowsToExport.map(r => {
+      const epxAmt = incVat ? r.totalInc : r.subtotal
+      const status = !r.found ? 'Not found' : STATUS_META[rowStatus(epxAmt, r.appQuote)].label
+      const v      = variance(epxAmt, r.appQuote)
+      const wDiff  = r.appWeight != null ? (r.chrgMass - r.appWeight).toFixed(2) : '—'
       return [r.waybill, r.psNo || '—', r.consignee, epxAmt.toFixed(2), r.appQuote != null ? r.appQuote.toFixed(2) : '—', v != null ? v.toFixed(2) : '—', r.chrgMass.toFixed(2), r.appWeight != null ? r.appWeight.toFixed(2) : '—', wDiff, status]
     })
-    const epxTotal = rows.reduce((s, r) => s + (incVat ? r.totalInc : r.subtotal), 0)
-    const appTotal = rows.reduce((s, r) => s + (r.appQuote ?? 0), 0)
-    const varTotal = rows.filter(r => r.appQuote != null).reduce((s, r) => s + variance(incVat ? r.totalInc : r.subtotal, r.appQuote), 0)
-    body.push(['', '', 'TOTAL', epxTotal.toFixed(2), appTotal.toFixed(2), varTotal.toFixed(2), '', '', '', ''])
+    const epxTot = rowsToExport.reduce((s, r) => s + (incVat ? r.totalInc : r.subtotal), 0)
+    const appTot = rowsToExport.reduce((s, r) => s + (r.appQuote ?? 0), 0)
+    const varTot = rowsToExport.filter(r => r.appQuote != null).reduce((s, r) => s + variance(incVat ? r.totalInc : r.subtotal, r.appQuote), 0)
+    body.push(['', '', 'TOTAL', epxTot.toFixed(2), appTot.toFixed(2), varTot.toFixed(2), '', '', '', ''])
+    return [header, ...body].map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n')
+  }
 
-    const csv = [header, ...body].map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n')
+  const downloadCSV = (issuesOnly = false) => {
+    if (!rows) return
+    const rowsToExport = issuesOnly
+      ? rows.filter(r => {
+          const epxAmt = incVat ? r.totalInc : r.subtotal
+          const status = !r.found ? 'not_found' : rowStatus(epxAmt, r.appQuote)
+          return ISSUE_STATUSES.has(status)
+        })
+      : rows
+    const csv  = buildCSV(rowsToExport)
     const blob = new Blob([csv], { type: 'text/csv' })
     const url  = URL.createObjectURL(blob)
     const a    = document.createElement('a'); a.href = url
-    a.download = filename.replace(/\.[^.]+$/, '') + '_reconciliation.csv'
+    a.download = filename.replace(/\.[^.]+$/, '') + (issuesOnly ? '_issues' : '_reconciliation') + '.csv'
     a.click(); URL.revokeObjectURL(url)
   }
 
   const epxTotal  = rows ? rows.reduce((s, r) => s + (incVat ? r.totalInc : r.subtotal), 0) : 0
   const appTotal  = rows ? rows.reduce((s, r) => s + (r.appQuote ?? 0), 0) : 0
   const varTotal  = rows ? rows.filter(r => r.appQuote != null).reduce((s, r) => s + variance(incVat ? r.totalInc : r.subtotal, r.appQuote), 0) : 0
-  const issues    = rows ? rows.filter(r => !r.found || rowStatus(incVat ? r.totalInc : r.subtotal, r.appQuote) !== 'match').length : 0
+  const issues    = rows ? rows.filter(r => {
+    const epxAmt = incVat ? r.totalInc : r.subtotal
+    const status = !r.found ? 'not_found' : rowStatus(epxAmt, r.appQuote)
+    return ISSUE_STATUSES.has(status)
+  }).length : 0
   const weightIssues = rows ? rows.filter(r => r.appWeight != null && weightStatus(r.chrgMass, r.appWeight) !== 'ok').length : 0
+
+  // Tab counts
+  const tabCounts = rows ? FILTER_TABS.reduce((acc, tab) => {
+    acc[tab.key] = rows.filter(r => {
+      const epxAmt = incVat ? r.totalInc : r.subtotal
+      const status = !r.found ? 'not_found' : rowStatus(epxAmt, r.appQuote)
+      if (tab.key === 'all')          return true
+      if (tab.key === 'issues')       return ISSUE_STATUSES.has(status)
+      if (tab.key === 'overcharged')  return status === 'over_low' || status === 'over_high'
+      if (tab.key === 'undercharged') return status === 'under_low' || status === 'under_high'
+      if (tab.key === 'not_found')    return status === 'not_found'
+      if (tab.key === 'match')        return status === 'match'
+      return true
+    }).length
+    return acc
+  }, {}) : {}
+
+  const colHeaders = [
+    { key: 'waybill',   label: 'Waybill' },
+    { key: 'psNo',      label: 'PS No' },
+    { key: 'consignee', label: 'Consignee' },
+    { key: 'epxAmt',    label: incVat ? 'EPX (inc VAT)' : 'EPX (excl VAT)' },
+    { key: 'appQuote',  label: 'App Quote' },
+    { key: 'variance',  label: 'Variance' },
+    { key: 'chrgMass',  label: 'EPX Chrg Mass' },
+    { key: 'appWeight', label: 'App Weight' },
+    { key: 'wDiff',     label: 'Wt Diff' },
+    { key: 'status',    label: 'Status' },
+  ]
 
   return (
     <div className="space-y-6">
@@ -271,9 +384,13 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
                 className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800">
                 Load new file
               </button>
-              <button onClick={downloadCSV}
+              <button onClick={() => downloadCSV(true)}
+                className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800">
+                <Download size={13} /> Issues CSV
+              </button>
+              <button onClick={() => downloadCSV(false)}
                 className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#FECD28] text-slate-900 hover:brightness-95">
-                <Download size={13} /> Download CSV
+                <Download size={13} /> Full CSV
               </button>
               <button onClick={handlePrint}
                 className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800">
@@ -285,11 +402,11 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
           {/* Summary tiles */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 no-print">
             {[
-              { label: 'EPX Invoice Total',  value: fmt(epxTotal),    sub: incVat ? 'inc VAT' : 'excl VAT' },
-              { label: 'App Quotes Total',   value: fmt(appTotal),    sub: 'EPX quotes from app' },
-              { label: 'Total Variance',     value: fmt(varTotal),    sub: varTotal > 0 ? 'overcharged' : varTotal < 0 ? 'undercharged' : 'balanced', highlight: Math.abs(varTotal) > 0.01 },
-              { label: 'Pricing Issues',     value: issues,           sub: `of ${rows.length} waybills` },
-              { label: 'Weight Discrepancies', value: weightIssues,   sub: '> 0.5 kg difference' },
+              { label: 'EPX Invoice Total',    value: fmt(epxTotal),  sub: incVat ? 'inc VAT' : 'excl VAT' },
+              { label: 'App Quotes Total',      value: fmt(appTotal),  sub: 'EPX quotes from app' },
+              { label: 'Total Variance',        value: fmt(varTotal),  sub: varTotal > 0 ? 'overcharged' : varTotal < 0 ? 'undercharged' : 'balanced', highlight: Math.abs(varTotal) > 0.01 },
+              { label: 'Pricing Issues',        value: issues,         sub: `of ${rows.length} waybills` },
+              { label: 'Weight Discrepancies',  value: weightIssues,   sub: '> 0.5 kg difference' },
             ].map(t => (
               <div key={t.label} className={`rounded-xl border p-4 ${t.highlight ? 'border-red-200 bg-red-50 dark:border-red-800 dark:bg-red-900/10' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800'}`}>
                 <p className="text-xs text-slate-400 mb-1">{t.label}</p>
@@ -299,10 +416,27 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
             ))}
           </div>
 
-          {/* Legend */}
-          <div className="flex flex-wrap gap-2 text-xs no-print">
-            {Object.entries(STATUS_META).map(([k, m]) => (
-              <span key={k} className={`px-2 py-0.5 rounded-full border ${m.badge}`}>{m.label}</span>
+          {/* Filter tabs */}
+          <div className="flex gap-1 border-b border-slate-200 dark:border-slate-700 no-print">
+            {FILTER_TABS.map(tab => (
+              <button
+                key={tab.key}
+                onClick={() => setActiveTab(tab.key)}
+                className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap
+                  ${activeTab === tab.key
+                    ? 'border-[#FECD28] text-slate-900 dark:text-slate-100'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'}`}
+              >
+                {tab.label}
+                {rows && (
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold
+                    ${activeTab === tab.key
+                      ? 'bg-[#FECD28] text-slate-900'
+                      : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400'}`}>
+                    {tabCounts[tab.key] ?? 0}
+                  </span>
+                )}
+              </button>
             ))}
           </div>
 
@@ -311,13 +445,29 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
-                  {['Waybill', 'PS No', 'Consignee', incVat ? 'EPX (inc VAT)' : 'EPX (excl VAT)', 'App Quote', 'Variance', 'EPX Chrg Mass', 'App Weight', 'Wt Diff', 'Status'].map(h => (
-                    <th key={h} className="text-left px-3 py-3 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide whitespace-nowrap">{h}</th>
+                  {colHeaders.map(col => (
+                    <th
+                      key={col.key}
+                      onClick={() => handleSort(col.key)}
+                      className="text-left px-3 py-3 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide whitespace-nowrap cursor-pointer hover:text-slate-700 dark:hover:text-slate-200 select-none"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        {col.label}
+                        <SortIcon col={col.key} />
+                      </span>
+                    </th>
                   ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rows.map((r, i) => {
+                {sortedRows.length === 0 && (
+                  <tr>
+                    <td colSpan={10} className="px-3 py-8 text-center text-sm text-slate-400">
+                      No rows in this filter
+                    </td>
+                  </tr>
+                )}
+                {sortedRows.map((r, i) => {
                   const epxAmt = incVat ? r.totalInc : r.subtotal
                   const status = !r.found ? 'not_found' : rowStatus(epxAmt, r.appQuote)
                   const meta   = STATUS_META[status]
@@ -365,11 +515,24 @@ export default function EPXReconcilePage({ orders = [], history = [] }) {
               </tbody>
               <tfoot>
                 <tr className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
-                  <td colSpan={3} className="px-3 py-3 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Total</td>
-                  <td className="px-3 py-3 tabular-nums font-bold text-slate-800 dark:text-slate-200">{fmt(epxTotal)}</td>
-                  <td className="px-3 py-3 tabular-nums font-bold text-slate-800 dark:text-slate-200">{fmt(appTotal)}</td>
-                  <td className={`px-3 py-3 tabular-nums font-bold ${Math.abs(varTotal) > 0.01 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}`}>
-                    {varTotal > 0 ? '+' : ''}{fmt(varTotal)}
+                  <td colSpan={3} className="px-3 py-3 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
+                    {activeTab === 'all' ? 'Total' : `Total (${sortedRows.length} shown)`}
+                  </td>
+                  <td className="px-3 py-3 tabular-nums font-bold text-slate-800 dark:text-slate-200">
+                    {fmt(sortedRows.reduce((s, r) => s + (incVat ? r.totalInc : r.subtotal), 0))}
+                  </td>
+                  <td className="px-3 py-3 tabular-nums font-bold text-slate-800 dark:text-slate-200">
+                    {fmt(sortedRows.reduce((s, r) => s + (r.appQuote ?? 0), 0))}
+                  </td>
+                  <td className={`px-3 py-3 tabular-nums font-bold ${
+                    Math.abs(sortedRows.filter(r => r.appQuote != null).reduce((s, r) => s + variance(incVat ? r.totalInc : r.subtotal, r.appQuote), 0)) > 0.01
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-green-600 dark:text-green-400'
+                  }`}>
+                    {(() => {
+                      const v = sortedRows.filter(r => r.appQuote != null).reduce((s, r) => s + variance(incVat ? r.totalInc : r.subtotal, r.appQuote), 0)
+                      return (v > 0 ? '+' : '') + fmt(v)
+                    })()}
                   </td>
                   <td colSpan={4} />
                 </tr>
